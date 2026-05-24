@@ -647,7 +647,7 @@
       dragonGhostHP = Math.max(dragonCurrentHP, dragonGhostHP - 0.4);
       const cx  = phaserScene.cameras.main.centerX;
       const cy  = phaserScene.cameras.main.centerY;
-      const barY = cy - 80 + 90;
+      const barY = cy + 90;
       drawHealthBar(cx, barY);
     }
 
@@ -669,7 +669,7 @@
     if (!phaserScene) return;
     const cx    = phaserScene.cameras.main.centerX;
     const cy    = phaserScene.cameras.main.centerY;
-    const barY  = cy - 80 + 90;
+    const barY  = cy + 90;
 
     // screen shake
     phaserScene.cameras.main.shake(180, 0.009);
