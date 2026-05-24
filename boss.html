@@ -227,7 +227,6 @@
 
 <div class="ui-overlay" id="uiOverlay">
   <div>Players: <span id="playerCount">0</span></div>
-  <div>Dragon HP: <span id="dragonHP">100</span> / <span id="dragonMaxHP">100</span></div>
 </div>
 
 <div class="status-text" id="statusText"></div>
@@ -585,8 +584,6 @@
       const players   = encounter.activePlayers
         ? Object.keys(encounter.activePlayers).length : 0;
 
-      document.getElementById('dragonHP').textContent    = Math.max(0, newHP);
-      document.getElementById('dragonMaxHP').textContent = newMaxHP;
       document.getElementById('playerCount').textContent = players;
 
       if (newHP !== dragonCurrentHP) {
