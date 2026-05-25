@@ -118,7 +118,7 @@
 
 <main class="attack-panel">
   <div id="authPanel" style="visibility:hidden; position:absolute; width:100%; text-align:center;"><p>Loading authentication...</p></div>
-  <div id="gamePanel" style="visibility:hidden;">
+  <div id="gamePanel">
     <p class="attack-status" id="attackStatus">Ready to attack!</p>
 
     <div class="bb-coin-stage" id="coinStage" aria-live="polite" aria-label="Coin result">
@@ -145,7 +145,7 @@
 
 <script type="module">
   import { initializeApp, getApps } from 'https://www.gstatic.com/firebasejs/10.12.0/firebase-app.js';
-  import { getAuth, onAuthStateChanged } from 'https://www.gstatic.com/firebasejs/10.12.0/firebase-auth.js';
+  import { getAuth, onAuthStateChanged, signInAnonymously } from 'https://www.gstatic.com/firebasejs/10.12.0/firebase-auth.js';
   import { getDatabase, ref, set, get, update } from 'https://www.gstatic.com/firebasejs/10.12.0/firebase-database.js';
   import { MYSTERY_SVG, FAIL_IMG, PASS_IMG } from './coin-asset.js';
 
@@ -193,6 +193,18 @@
   // ── Auth ──────────────────────────────────────────────────────────────
   let currentUserId = null, isRolling = false, cooldownUntil = 0;
 
+  // Auth gating disabled — game is open to all visitors.
+  // signInAnonymously runs silently so Firebase writes still satisfy auth != null rules.
+  // Each visitor gets a unique session UID without any login UI.
+  onAuthStateChanged(_auth, user => {
+    if (user) {
+      currentUserId = user.uid;
+    } else {
+      signInAnonymously(_auth).catch(console.error);
+    }
+  });
+
+  /* ORIGINAL AUTH-GATED VERSION — uncomment to restore login-required access:
   onAuthStateChanged(_auth, user => {
     if (!user) {
       authPanel.style.visibility = 'visible';
@@ -206,10 +218,11 @@
     set(ref(_db, `${DB_ROOT}/${ENCOUNTER_ID}/activePlayers/${user.uid}`),
       { lastAttackTime: Date.now(), onCooldown: false, cooldownUntil: 0 }).catch(console.error);
   });
+  */
 
   // ── Attack handler ────────────────────────────────────────────────────
   btnAttack.addEventListener('click', async () => {
-    if (isRolling || !currentUserId) return;
+    if (isRolling || !currentUserId) { attackStatus.textContent = 'Connecting... try again in a moment.'; return; }
     if (Date.now() < cooldownUntil) { attackStatus.textContent = 'You are still recovering...'; return; }
 
     isRolling = true;
