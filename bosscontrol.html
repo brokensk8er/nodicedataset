@@ -474,11 +474,21 @@
   // Ability bank — define and assign per creature by editing this array.
   // Auto-fire interval state is session-local: closing this tab stops auto-fire.
   const BOSS_ABILITIES = [
-    { id: 'roar',   name: 'Thunderous Roar',  desc: 'A deafening roar shakes the arena and terrifies all who hear it.' },
-    { id: 'slam',   name: 'Ground Slam',       desc: 'A devastating strike sends shockwaves cracking through the ground.' },
-    { id: 'fire',   name: 'Inferno Breath',    desc: 'Searing flames sweep across the battlefield in a blazing torrent.' },
-    { id: 'shadow', name: 'Shadow Step',       desc: 'The boss vanishes into darkness and reappears in an unexpected location.' },
-    { id: 'shield', name: 'Void Shield',       desc: 'An impenetrable barrier of dark energy surrounds the boss briefly.' },
+    { id: 'roar',   name: 'Thunderous Roar',  icon: '📣',
+      desc: 'Locks all players out from attacking for 6 seconds.',
+      effect: { type: 'lockout', duration: 6000 } },
+    { id: 'slam',   name: 'Ground Slam',       icon: '💥',
+      desc: "Doubles the next attack cooldown for all players (5 seconds).",
+      effect: { type: 'slam', duration: 0 } },
+    { id: 'fire',   name: 'Inferno Breath',    icon: '🔥',
+      desc: 'Halves attack success rate for all players for 15 seconds.',
+      effect: { type: 'inferno', duration: 15000 } },
+    { id: 'shadow', name: 'Shadow Step',       icon: '👁️',
+      desc: 'All attacks miss the boss for 8 seconds — no damage dealt.',
+      effect: { type: 'dodge', duration: 8000 } },
+    { id: 'shield', name: 'Void Shield',       icon: '🛡️',
+      desc: 'Boss is immune to all damage for 10 seconds.',
+      effect: { type: 'immune', duration: 10000 } },
   ];
 
   // ── Firebase init ──────────────────────────────────────────────────────────
@@ -751,8 +761,16 @@
   }
 
   async function fireAbility(ab) {
+    const now = Date.now();
     try {
-      await set(ref(_db, DB_PATH + '/ability'), { id: ab.id, name: ab.name, timestamp: Date.now() });
+      await set(ref(_db, DB_PATH + '/ability'), {
+        id:         ab.id,
+        name:       ab.name,
+        icon:       ab.icon ?? '⚡',
+        timestamp:  now,
+        effectType: ab.effect?.type ?? 'visual',
+        expiresAt:  (ab.effect?.duration ?? 0) > 0 ? now + ab.effect.duration : 0,
+      });
     } catch (e) { console.error('Ability fire failed:', e); }
   }
 

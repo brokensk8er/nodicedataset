@@ -97,9 +97,44 @@
     .btn-attack:hover:not(:disabled) { background:var(--color-accent); color:var(--color-bg); }
     .btn-attack:disabled  { opacity:0.5; cursor:not-allowed; }
     .btn-attack.rolling   { opacity:0.7; }
+
+    /* ── Boss ability effect banner ─────────────────────────── */
+    .effect-banner {
+      position: fixed; top: 0; left: 0; right: 0; z-index: 50;
+      padding: 10px 20px; text-align: center;
+      font-family: 'Cinzel', serif; font-size: clamp(13px, 3.5vw, 18px);
+      font-weight: 700; letter-spacing: .06em;
+      display: flex; align-items: center; justify-content: center; gap: 10px;
+      animation: bannerSlideIn .35s ease both;
+    }
+    .effect-banner.hidden { display: none; }
+    @keyframes bannerSlideIn {
+      from { transform: translateY(-100%); opacity: 0; }
+      to   { transform: translateY(0);     opacity: 1; }
+    }
+    .effect-banner[data-type="lockout"] { background: rgba(180,0,0,.92); color: #fff; }
+    .effect-banner[data-type="inferno"] { background: rgba(200,60,0,.92); color: #ffe0a0; }
+    .effect-banner[data-type="dodge"]   { background: rgba(60,0,140,.92); color: #cc99ff; }
+    .effect-banner[data-type="immune"]  { background: rgba(0,60,180,.92); color: #aaddff; }
+    .effect-banner[data-type="slam"]    { background: rgba(100,50,0,.92); color: #ffcc88; }
+    .effect-timer { font-size: .75em; opacity: .8; min-width: 2.5em; }
+
+    /* ── Full-screen ability flash ───────────────────────────── */
+    .ability-screen-flash {
+      position: fixed; inset: 0; pointer-events: none; z-index: 40; opacity: 0;
+    }
+    .ability-screen-flash.flashing { animation: screenFlash .55s ease-out forwards; }
+    @keyframes screenFlash { 0% { opacity: 1; } 100% { opacity: 0; } }
   </style>
 </head>
 <body class="bossbattle-page">
+
+<div class="effect-banner hidden" id="effectBanner" role="alert" aria-live="assertive">
+  <span id="effectIcon"></span>
+  <span id="effectLabel"></span>
+  <span class="effect-timer" id="effectTimer"></span>
+</div>
+<div class="ability-screen-flash" id="abilityFlash"></div>
 
 <div class="smoke-wrap" aria-hidden="true">
   <div class="smoke s1"></div>
@@ -146,7 +181,7 @@
 <script type="module">
   import { initializeApp, getApps } from 'https://www.gstatic.com/firebasejs/10.12.0/firebase-app.js';
   import { getAuth, onAuthStateChanged, signInAnonymously } from 'https://www.gstatic.com/firebasejs/10.12.0/firebase-auth.js';
-  import { getDatabase, ref, set, get, update } from 'https://www.gstatic.com/firebasejs/10.12.0/firebase-database.js';
+  import { getDatabase, ref, set, get, update, onValue } from 'https://www.gstatic.com/firebasejs/10.12.0/firebase-database.js';
   import { MYSTERY_SVG, FAIL_IMG, PASS_IMG } from './coin-asset.js';
 
   const ENCOUNTER_ID = 'dragon';
@@ -190,6 +225,14 @@
     coinFace.innerHTML = `<img src="${PASS_IMG}" alt="pass" style="width:100%;height:100%;object-fit:cover;border-radius:50%;">`;
   }
 
+  // ── Effect state ──────────────────────────────────────────────────────
+  let activeEffect        = null;
+  let effectClearTimer    = null;
+  let effectTickInterval  = null;
+  let slamPending         = false;
+  let lastAbilityTimestamp = 0;
+  let _listeningAbility   = false;
+
   // ── Auth ──────────────────────────────────────────────────────────────
   let currentUserId = null, isRolling = false, cooldownUntil = 0;
 
@@ -199,6 +242,7 @@
   onAuthStateChanged(_auth, user => {
     if (user) {
       currentUserId = user.uid;
+      if (!_listeningAbility) { _listeningAbility = true; listenAbility(); }
     } else {
       signInAnonymously(_auth).catch(console.error);
     }
@@ -224,6 +268,19 @@
   btnAttack.addEventListener('click', async () => {
     if (isRolling || !currentUserId) { attackStatus.textContent = 'Connecting... try again in a moment.'; return; }
     if (Date.now() < cooldownUntil) { attackStatus.textContent = 'You are still recovering...'; return; }
+    if (activeEffect?.type === 'lockout' && Date.now() < activeEffect.expiresAt) {
+      attackStatus.textContent = '⚠ Terrified — you cannot attack!';
+      return;
+    }
+
+    // Determine success rate (inferno halves it)
+    const successChance = (activeEffect?.type === 'inferno' && Date.now() < activeEffect.expiresAt) ? 0.25 : 0.5;
+    // Dodge/immune: attack animates but deals no damage
+    const isDodged = (activeEffect?.type === 'dodge' || activeEffect?.type === 'immune')
+      && Date.now() < activeEffect.expiresAt;
+    // Slam: next cooldown is 5s
+    const thisCooldown = slamPending ? 5000 : 2000;
+    if (slamPending) slamPending = false;
 
     isRolling = true;
     btnAttack.disabled = true;
@@ -232,7 +289,7 @@
     attackStatus.textContent = 'Rolling...';
     document.body.removeAttribute('data-result');
 
-    const rollResult = Math.random() < 0.5 ? 'go_time' : 'no_time';
+    const rollResult = Math.random() < successChance ? 'go_time' : 'no_time';
     await animateCoinFlip(rollResult === 'go_time');
 
     try {
@@ -243,19 +300,24 @@
         return;
       }
       const encounter = snap.val(), updates = {};
-      if (rollResult === 'go_time') {
+      if (rollResult === 'go_time' && !isDodged) {
         const newHP = Math.max(0, encounter.dragonHP - 1);
         updates[`${DB_ROOT}/${ENCOUNTER_ID}/dragonHP`] = newHP;
         if (newHP <= 0) updates[`${DB_ROOT}/${ENCOUNTER_ID}/status`] = 'defeated';
         resultText.textContent = PASS_LINES[Math.floor(Math.random() * PASS_LINES.length)];
         attackStatus.textContent = 'Hit! The dragon takes damage!';
+      } else if (rollResult === 'go_time' && isDodged) {
+        resultText.textContent = activeEffect?.type === 'immune'
+          ? '🛡️ Shielded! The blow is absorbed.'
+          : '👁️ Evaded! The boss vanishes before impact.';
+        attackStatus.textContent = 'The attack was deflected!';
       } else {
         resultText.textContent = FAIL_LINES[Math.floor(Math.random() * FAIL_LINES.length)];
         attackStatus.textContent = 'Miss! The dragon is unimpressed.';
       }
       resultText.style.visibility = 'visible';
-      cooldownUntil = Date.now() + 2000;
-      startCooldownTimer();
+      cooldownUntil = Date.now() + thisCooldown;
+      startCooldownTimer(thisCooldown);
       if (Object.keys(updates).length > 0) await update(ref(_db), updates);
     } catch (err) {
       console.error('Attack error:', err);
@@ -264,6 +326,10 @@
 
     isRolling = false;
     btnAttack.classList.remove('rolling');
+    // Keep button disabled if still locked out
+    if (!activeEffect || activeEffect.type !== 'lockout' || Date.now() >= activeEffect.expiresAt) {
+      btnAttack.disabled = false;
+    }
   });
 
   // ── Coin flip animation (coinflip2 logic, setTimeout-based) ──────────
@@ -312,10 +378,10 @@
   }
 
   // ── Cooldown sweep (WoW-style clock wipe) ────────────────────────────
-  // 0–500ms: face visible, no overlay; 500–2000ms: sweep clears from 12 o'clock
-  function startCooldownTimer() {
+  // First 500ms: result face visible; remainder: sweep clears from 12 o'clock
+  function startCooldownTimer(duration = 2000) {
     btnAttack.disabled = true;
-    const sweepDuration = 1500;
+    const sweepDuration = Math.max(500, duration - 500);
     setTimeout(() => {
       coinOverlay.style.visibility = 'visible';
       const start = Date.now();
@@ -328,11 +394,98 @@
           requestAnimationFrame(frame);
         } else {
           coinOverlay.style.visibility = 'hidden';
-          btnAttack.disabled = false;
-          attackStatus.textContent = 'Ready to attack!';
+          const stillLocked = activeEffect?.type === 'lockout' && Date.now() < activeEffect.expiresAt;
+          if (!stillLocked) btnAttack.disabled = false;
+          attackStatus.textContent = stillLocked ? '⚠ TERRIFIED — Cannot attack!' : 'Ready to attack!';
         }
       })();
     }, 500);
+  }
+
+  // ── Ability effect system ─────────────────────────────────────────────
+  function listenAbility() {
+    onValue(ref(_db, `${DB_ROOT}/${ENCOUNTER_ID}/ability`), snap => {
+      if (!snap.exists()) return;
+      const data = snap.val();
+      if (!data?.timestamp || data.timestamp === lastAbilityTimestamp) return;
+      lastAbilityTimestamp = data.timestamp;
+      applyAbilityEffect(data);
+    });
+  }
+
+  function applyAbilityEffect({ id, name, icon, effectType, expiresAt }) {
+    clearActiveEffect();
+
+    // Screen flash
+    const flashEl = document.getElementById('abilityFlash');
+    const flashColors = {
+      lockout: 'rgba(220,0,0,.52)', inferno: 'rgba(255,90,0,.52)',
+      dodge:   'rgba(80,0,200,.48)', immune:  'rgba(0,80,230,.48)',
+      slam:    'rgba(160,70,0,.50)',
+    };
+    flashEl.style.background = flashColors[effectType] ?? 'rgba(255,150,0,.4)';
+    flashEl.classList.remove('flashing');
+    void flashEl.offsetWidth;
+    flashEl.classList.add('flashing');
+    flashEl.addEventListener('animationend', () => flashEl.classList.remove('flashing'), { once: true });
+
+    if (effectType === 'slam') {
+      slamPending = true;
+      showEffectBanner(icon, name + ' — Next cooldown: 5 seconds', 'slam', 0);
+      setTimeout(hideEffectBanner, 3500);
+      return;
+    }
+
+    const duration = (expiresAt ?? 0) - Date.now();
+    if (duration <= 0) return;
+
+    activeEffect = { type: effectType, expiresAt };
+
+    if (effectType === 'lockout') {
+      btnAttack.disabled = true;
+      attackStatus.textContent = '⚠ TERRIFIED — Cannot attack!';
+    }
+
+    showEffectBanner(icon, name, effectType, expiresAt);
+
+    effectTickInterval = setInterval(() => {
+      if (!activeEffect) { clearInterval(effectTickInterval); return; }
+      const rem = Math.max(0, activeEffect.expiresAt - Date.now());
+      const timerEl = document.getElementById('effectTimer');
+      if (timerEl) timerEl.textContent = `${Math.ceil(rem / 1000)}s`;
+      if (rem <= 0) clearActiveEffect();
+    }, 250);
+
+    effectClearTimer = setTimeout(clearActiveEffect, duration);
+  }
+
+  function clearActiveEffect() {
+    const wasLockout = activeEffect?.type === 'lockout';
+    activeEffect = null;
+    clearTimeout(effectClearTimer);
+    clearInterval(effectTickInterval);
+    hideEffectBanner();
+    if (wasLockout && !isRolling && Date.now() >= cooldownUntil) {
+      btnAttack.disabled = false;
+      attackStatus.textContent = 'Ready to attack!';
+    }
+  }
+
+  function showEffectBanner(icon, label, type, expiresAt) {
+    const banner  = document.getElementById('effectBanner');
+    document.getElementById('effectIcon').textContent  = icon  ?? '⚡';
+    document.getElementById('effectLabel').textContent = label ?? '';
+    document.getElementById('effectTimer').textContent = expiresAt > 0
+      ? `${Math.ceil((expiresAt - Date.now()) / 1000)}s` : '';
+    banner.dataset.type = type;
+    banner.classList.remove('hidden');
+    banner.style.animation = 'none';
+    void banner.offsetWidth;
+    banner.style.animation = '';
+  }
+
+  function hideEffectBanner() {
+    document.getElementById('effectBanner').classList.add('hidden');
   }
 </script>
 <script src="theme-toggle.js"></script>
