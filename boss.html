@@ -186,13 +186,14 @@
       align-items: center;
       justify-content: center;
       pointer-events: none;
-      animation: ability-bg 2.5s ease-out forwards;
     }
-    @keyframes ability-bg {
-      0%   { background: rgba(255, 100, 0, 0.28); }
-      25%  { background: rgba(255, 100, 0, 0.08); }
-      100% { background: rgba(0,   0,   0, 0); }
-    }
+    /* Default fallback keyframe (overridden per-ability in JS) */
+    @keyframes ability-bg-default { 0%{background:rgba(255,100,0,0.28)} 25%{background:rgba(255,100,0,0.08)} 100%{background:rgba(0,0,0,0)} }
+    @keyframes ability-bg-roar    { 0%{background:rgba(200,0,0,0.34)}   25%{background:rgba(200,0,0,0.10)}   100%{background:rgba(0,0,0,0)} }
+    @keyframes ability-bg-slam    { 0%{background:rgba(160,70,0,0.34)}  25%{background:rgba(160,70,0,0.10)}  100%{background:rgba(0,0,0,0)} }
+    @keyframes ability-bg-fire    { 0%{background:rgba(255,60,0,0.38)}  25%{background:rgba(255,60,0,0.12)}  100%{background:rgba(0,0,0,0)} }
+    @keyframes ability-bg-shadow  { 0%{background:rgba(80,0,180,0.32)}  25%{background:rgba(80,0,180,0.10)}  100%{background:rgba(0,0,0,0)} }
+    @keyframes ability-bg-shield  { 0%{background:rgba(0,80,220,0.32)}  25%{background:rgba(0,80,220,0.10)}  100%{background:rgba(0,0,0,0)} }
     .ability-flash-name {
       font-family: 'Cinzel', serif;
       font-size: clamp(36px, 7vw, 68px);
@@ -270,12 +271,14 @@
   let bgMain, bgLava;
   let healthBarBg, healthBarGhost, healthBarFg, healthBarBorder;
   let healthBarText;
-  let dragonMaxHP         = 500;
-  let dragonCurrentHP     = 500;
-  let dragonGhostHP       = 500;   // lags behind for ghost bar
-  let animationQueue      = [];
-  let isAnimating         = false;
+  let dragonMaxHP          = 500;
+  let dragonCurrentHP      = 500;
+  let dragonGhostHP        = 500;   // lags behind for ghost bar
+  let animationQueue       = [];
+  let isAnimating          = false;
   let lastAbilityTimestamp = 0;
+  let bossDurationInterval = null;
+  let bossEffectTimer      = null;
 
   // ── Background theme palettes ─────────────────────────────────
   const BACKGROUND_THEMES = {
@@ -558,18 +561,64 @@
     document.getElementById('boss-speech').classList.add('hidden');
   }
 
-  function triggerAbilityFlash(name) {
+  const ABILITY_THEMES = {
+    roar:   { color: '#ff4444', shadow: '#ff000099', bgAnim: 'ability-bg-roar',   shake: [500, 0.018] },
+    slam:   { color: '#ff8800', shadow: '#ff660088', bgAnim: 'ability-bg-slam',   shake: [350, 0.022] },
+    fire:   { color: '#ff6600', shadow: '#ff440088', bgAnim: 'ability-bg-fire',   shake: null },
+    shadow: { color: '#bb55ff', shadow: '#9900ff88', bgAnim: 'ability-bg-shadow', shake: null },
+    shield: { color: '#44bbff', shadow: '#0088ff88', bgAnim: 'ability-bg-shield', shake: null },
+  };
+
+  function clearBossDurationEffect() {
+    clearInterval(bossDurationInterval);
+    clearTimeout(bossEffectTimer);
+    bossDurationInterval = null;
+    if (dragonSprite)      { dragonSprite.setAlpha(1);      dragonSprite.clearTint(); }
+    if (dragonImageSprite) { dragonImageSprite.setAlpha(1); dragonImageSprite.clearTint(); }
+  }
+
+  function applyBossDurationEffect(effectType, expiresAt) {
+    clearBossDurationEffect();
+    const remaining = (expiresAt ?? 0) - Date.now();
+    if (!phaserScene || remaining <= 0) return;
+
+    if (effectType === 'dodge') {
+      if (dragonSprite)      dragonSprite.setAlpha(0.22);
+      if (dragonImageSprite) dragonImageSprite.setAlpha(0.22);
+    } else if (effectType === 'immune') {
+      let toggled = false;
+      bossDurationInterval = setInterval(() => {
+        toggled = !toggled;
+        const tint = toggled ? 0x4488ff : 0xffffff;
+        if (dragonSprite)      dragonSprite.setTint(tint);
+        if (dragonImageSprite) dragonImageSprite.setTint(tint);
+      }, 450);
+    }
+
+    bossEffectTimer = setTimeout(clearBossDurationEffect, remaining);
+  }
+
+  function triggerAbilityFlash(id, name, icon, effectType, expiresAt) {
+    const t = ABILITY_THEMES[id] ?? { color: '#ffcc00', shadow: '#ff990088', bgAnim: 'ability-bg-default', shake: null };
+
     const overlay = document.getElementById('ability-flash');
     const nameEl  = overlay.querySelector('.ability-flash-name');
-    nameEl.textContent = '⚡ ' + name;
+
+    nameEl.style.color      = t.color;
+    nameEl.style.textShadow = `0 0 40px ${t.shadow}, 0 0 80px ${t.shadow.slice(0, 7)}55`;
+    nameEl.textContent      = (icon || '⚡') + ' ' + name;
+
     overlay.classList.remove('hidden');
-    // Restart animations
     overlay.style.animation = 'none';
     nameEl.style.animation  = 'none';
     void overlay.offsetWidth;
-    overlay.style.animation = '';
-    nameEl.style.animation  = '';
+    overlay.style.animation = `${t.bgAnim} 2.5s ease-out forwards`;
+    nameEl.style.animation  = 'ability-text 2.5s ease-out forwards';
+
     setTimeout(() => overlay.classList.add('hidden'), 2500);
+
+    if (t.shake) phaserScene?.cameras.main.shake(t.shake[0], t.shake[1]);
+    if (effectType && (expiresAt ?? 0) > Date.now()) applyBossDurationEffect(effectType, expiresAt);
   }
 
   // ── Firebase listener ─────────────────────────────────────────
@@ -627,10 +676,10 @@
     // Ability activation — deduplicate by timestamp to avoid replay on reconnect
     onValue(ref(_db, `${DB_ROOT}/${ENCOUNTER_ID}/ability`), snap => {
       if (!snap.exists()) return;
-      const { name, timestamp } = snap.val();
+      const { id, name, icon, timestamp, effectType, expiresAt } = snap.val();
       if (timestamp && timestamp !== lastAbilityTimestamp) {
         lastAbilityTimestamp = timestamp;
-        triggerAbilityFlash(name);
+        triggerAbilityFlash(id, name, icon, effectType, expiresAt);
       }
     });
   }
