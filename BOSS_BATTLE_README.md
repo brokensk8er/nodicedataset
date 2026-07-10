@@ -1,361 +1,102 @@
-# Boss Battle Encounter - Complete Implementation
+# Boss Battle — Current State
 
-## Overview
+*Last refreshed: 2026-07-10, after commit `4bfcde9` (ability mechanics + docs).*
 
-This directory contains a complete boss battle system for No Dice Dataset, built with:
-- **Frontend:** Phaser 4 (display) + Vanilla HTML/JS (user controls)
-- **Real-time Sync:** Firebase Realtime Database
-- **Game Logic:** Cloud Functions (authoritative server-side)
-- **Authentication:** Firebase Auth (existing profile-auth.js)
+Boss Battle is a live, multiplayer "attack the dragon" encounter for show night. It's always the same three files working together (see `CLAUDE.md`):
 
-## Quick Start
+| File | Role |
+|---|---|
+| `bossbattle.html` | Player-facing attack page. Anyone with the link can join — no sign-in required. |
+| `boss.html` | The big-screen display. Phaser 4 scene: animated cave background, dragon sprite, segmented health bar, ability effects. |
+| `bosscontrol.html` | DM/admin control panel. Sets HP, boss name/graphic, background, speech, and triggers abilities. Gated to `isAdmin: true` Firestore users. |
 
-**For Users (Next Session):**
-
-1. **Read this first:** `BOSS_BATTLE_HANDOFF.md` (10 min read)
-2. **Deploy everything:** Use `boss-battle-setup.sh` script OR follow `BOSS_BATTLE_MANUAL_SETUP.md`
-3. **Test end-to-end:** Open `boss.html` + `bossbattle.html` in browser
-4. **Monitor logs:** Watch `firebase functions:log` during testing
-
-**Estimated time:** 30-45 minutes to full deployment
+All three talk to each other only through Firebase Realtime Database — there's no server-authoritative game loop anymore (see "What changed" below).
 
 ---
 
-## Documentation Files
-
-| File | Purpose | Time | Priority |
-|------|---------|------|----------|
-| **BOSS_BATTLE_HANDOFF.md** | Complete implementation guide | 15 min | 🔴 READ FIRST |
-| **BOSS_BATTLE_QUICKREF.md** | Copy-paste commands & constants | 5 min | 🟢 During deployment |
-| **BOSS_BATTLE_MANUAL_SETUP.md** | Step-by-step deployment | 20 min | 🟡 If not using script |
-| **BOSS_BATTLE_DEBUG.md** | Fixes & troubleshooting | 10 min | 🟡 If things break |
-| **BOSS_BATTLE_CODE_REVIEW.md** | Code analysis & security | 10 min | 🔵 Optional deep dive |
-
----
-
-## Implementation Status
-
-### Session 1: Core Loop ✅ COMPLETE
-
-**Files Created:**
-- ✅ `bossbattle.html` - User attack page (350 LOC)
-- ✅ `boss.html` - Phaser 4 display (280 LOC)
-- ✅ `functions/` - Cloud Functions (200 LOC)
-- ✅ `database.rules.json` - Security rules (updated)
-
-**Infrastructure:**
-- ✅ Realtime Database path `/encounters` defined
-- ✅ Firebase Cloud Functions skeleton ready
-- ✅ Authentication integrated (reuses profile-auth.js)
-
-**Documentation:**
-- ✅ Comprehensive handoff guide
-- ✅ Setup scripts (automated + manual)
-- ✅ Debugging guide with known issues
-- ✅ Code review with all logic verified
-- ✅ Quick reference for deployment
-
-### Session 2: Deployment & Testing (TODO)
-
-**Checklist:**
-- [ ] Run `npm install` in `functions/` directory
-- [ ] Deploy Cloud Functions: `firebase deploy --only functions`
-- [ ] Deploy database rules: `firebase deploy --only database`
-- [ ] Initialize first encounter in Firebase
-- [ ] Test end-to-end (boss.html + bossbattle.html)
-- [ ] Verify multiplayer sync
-- [ ] Check Cloud Function logs for errors
-- [ ] Measure latency (target: <500ms)
-
-### Session 3: Polish & Tuning (TODO)
-
-**Enhancements:**
-- [ ] Red flash overlay on damage
-- [ ] Enhanced victory screen (gravestone overlay)
-- [ ] Adjust dragon HP based on test battle duration
-- [ ] Optimize animation queue
-- [ ] Add player counter updates
-- [ ] Test with 20+ concurrent players
-
----
-
-## Architecture Diagram
+## Architecture (as it actually runs today)
 
 ```
-USERS (bossbattle.html on phones/tablets)
-    ↓ Click Attack → 50/50 coin flip
-    ↓ Write to Realtime DB
-    ↓
-REALTIME DATABASE (/encounters/{id}/recentAttacks)
-    ↓ Triggers
-    ↓
-CLOUD FUNCTIONS (validateAttack)
-    ├─ Validate rollResult
-    ├─ Check cooldown
-    ├─ Apply 1 HP damage (or 1.5s cooldown)
-    ├─ Update /dragonHP
-    └─ Update player cooldown state
-    ↓
-REALTIME DATABASE (updated state)
-    ↓ Real-time listeners
-    ↓
-BOSS DISPLAY (boss.html on laptop)
-    ├─ Animate HP bar depletion
-    ├─ Show incoming attack coins
-    ├─ Update player count
-    └─ Victory screen on defeat
-    ↓
-    └─ Redirect to coinflip2.html
+bosscontrol.html (DM, phone/laptop)
+  → writes directly to nodice/encounters/dragon/*
+  → HP, name, graphic, background, speech, ability{}
+
+bossbattle.html (players, any phone)
+  → client-side coin flip (50% base, modified by active ability)
+  → on hit: reads dragonHP, writes dragonHP - 1 directly
+  → listens to nodice/encounters/dragon/ability for effect banners
+
+boss.html (the display, one instance, projector/TV)
+  → listens to nodice/encounters/dragon/* for everything
+  → animates HP bar, dragon sprite, ability flashes, victory screen
 ```
 
----
+Every write is a direct client → Realtime DB write guarded only by `database.rules.json` (`auth != null`, plus type/enum validation). There is no Cloud Function in the hot path — `bosscontrol.html`'s "Spawn / Respawn Boss" button *tries* the `initializeEncounter` callable first and falls back to a direct write if it's unavailable (see `bosscontrol.html` line ~594). `functions/validateAttack.js` (`validateAttack`, `counterAttack`) is not called by anything anymore — the damage-per-hit and cooldown logic it implements now lives entirely client-side in `bossbattle.html`.
 
-## Key Features
+### Data model — `nodice/encounters/{encounterId}` (today: `dragon`)
 
-### User Attack Page (bossbattle.html)
-- ✅ Firebase authentication required
-- ✅ Coin flip animation (50/50 RNG)
-- ✅ Result messages (flavor text)
-- ✅ Automatic cooldown on failed rolls (1.5s)
-- ✅ Counter-attack notifications (5s timeout)
-- ✅ Real-time sync with display page
+| Field | Written by | Read by |
+|---|---|---|
+| `dragonHP`, `dragonMaxHP`, `status` | `bosscontrol.html` (HP controls, spawn), `bossbattle.html` (on hit) | `boss.html` |
+| `name` | `bosscontrol.html` | `boss.html` |
+| `graphic { type, value, label }` | `bosscontrol.html` (Identity shelf) | `boss.html` |
+| `background` (theme key) | `bosscontrol.html` (Scene shelf) | `boss.html` |
+| `speech { text, timestamp }` | `bosscontrol.html` (Speech shelf) | `boss.html` |
+| `ability { id, name, icon, timestamp, effectType, expiresAt }` | `bosscontrol.html` (Abilities shelf) | `boss.html` **and** `bossbattle.html` |
+| `activePlayers`, `recentAttacks`, `counterAttackLog` | — nothing writes these anymore | `boss.html` reads `activePlayers` for the player count |
 
-### Boss Display (boss.html)
-- ✅ Phaser 4 rendering
-- ✅ Dragon sprite (emoji 🐉)
-- ✅ Health bar (green/red)
-- ✅ Smooth HP animations (ease-out)
-- ✅ Incoming attack animations (✓/✗ coins)
-- ✅ Player count display
-- ✅ Victory screen + redirect
-- ✅ Real-time sync from database
-
-### Cloud Functions
-- ✅ Authoritative damage logic (prevents cheating)
-- ✅ Per-player cooldown management
-- ✅ Scheduled counter-attacks (every 10 min)
-- ✅ Encounter initialization
-
-### Security
-- ✅ Firebase Auth required for attacks
-- ✅ Database rules validate all data
-- ✅ Server-side damage calculation (not client)
-- ✅ Invalid attacks rejected and deleted
+Rules for all of the above live in `database.rules.json` under `nodice/encounters` and are current (they match the field names actually in use).
 
 ---
 
-## Configuration Constants
+## Feature rundown
 
-All tunable. See `BOSS_BATTLE_QUICKREF.md` for exact line numbers.
+### `bosscontrol.html` — 5 shelves
+- **Encounter** — set Max HP / current HP, reset to full, spawn/respawn.
+- **Identity** — boss name, and a graphic picker (`BOSS_GRAPHICS` array). Emoji options ship today (dragon, lich, zombie, ogre, kraken, spider, troll, serpent, demon, wraith); there's a commented-out slot for image-based bosses.
+- **Scene** — background picker: cave / volcano / ice / ruins / abyss / forest. These are **procedural Phaser gradients**, not art (see Pixel Art section).
+- **Speech** — free-text speech bubble shown over the boss on the display.
+- **Abilities** — 5 defined in `BOSS_ABILITIES`: Thunderous Roar (6s attack lockout), Ground Slam (doubles next cooldown), Inferno Breath (halves hit chance 15s), Shadow Step (attacks whiff, no damage, 8s), Void Shield (full damage immunity, 10s). Each can be fired manually or set to auto-fire on an interval (session-local — stops if the DM's tab closes).
 
-```javascript
-// Difficulty
-DAMAGE_PER_HIT = 1              // HP per successful roll
-FAILED_ROLL_COOLDOWN = 1500     // ms (1.5 seconds)
-COUNTER_ATTACK_COOLDOWN = 5000  // ms (5 seconds)
+### `bossbattle.html`
+- Silent anonymous Firebase auth (no login UI) — opened to all visitors as of commit `f0e6416`. The commented-out sign-in-gated version is still in the file if you ever want it back.
+- Coin-flip attack (ported visuals from `coinflip2.html`), WoW-style clock-wipe cooldown (2s normal, 5s after a Ground Slam).
+- Reacts to whatever ability is currently active: lockout disables the button, inferno halves the hit chance, dodge/immune animate a hit that deals no damage.
 
-// Timing
-COUNTER_ATTACK_FREQUENCY = 10   // minutes (every 10 min)
-HP_ANIMATION_DURATION = 500     // ms (smooth depletion)
-COIN_ANIMATION_DURATION = 1000  // ms (floating coin)
+### `boss.html`
+- Phaser 4 scene: gradient cave background + ember/fog particles, dragon emoji/image with idle bob, segmented HP bar with a lagging "ghost" bar, floating damage numbers, screen shake on damage, low/critical-HP vignette.
+- Boss name banner, speech bubble, and full-screen ability flash (color/shake themed per ability) — all driven by `bosscontrol.html` writes.
+- Victory screen (skull + fanfare) on defeat, then redirects to `coinflip2.html`.
 
-// Dragon
-DRAGON_MAX_HP = 500             // Starting HP (adjust based on test)
-DRAGON_EMOJI = '🐉'             // Change if desired
+---
 
-// Encounter
-ENCOUNTER_ID = 'encounter_001'  // Can run multiple
-REDIRECT_ON_DEFEAT = 'coinflip2.html'
+## What changed since the original build (for context)
+
+The six original `BOSS_BATTLE_*.md` docs (HANDOFF/QUICKREF/CODE_REVIEW/DEBUG/MANUAL_SETUP) described a "Session 1" prototype: Cloud Functions as the authoritative damage engine, players writing to `recentAttacks` and a trigger validating and applying damage, `/encounters/encounter_001` at the DB root. That's not how it works today — the game moved to direct client writes under `nodice/encounters/dragon`, and `bosscontrol.html` (not in the original docs at all) became the primary DM interface. Those five docs have been removed since they'd actively mislead anyone deploying against the current code; anything still relevant is folded in above and in `BOSS_BATTLE_HANDOFF.md`.
+
+---
+
+## Known gaps / rough edges
+
+- **Player count is always 0.** `boss.html` reads `activePlayers` for its top-left counter, but nothing in the live `bossbattle.html` path writes to `activePlayers` anymore (only the commented-out auth-gated version does). Either wire up a lightweight presence write or drop the counter.
+- **`functions/validateAttack.js` (`validateAttack`, `counterAttack`) is dead code.** Nothing triggers it. `initializeEncounter` is the only callable still used, and only as a first attempt before falling back to a direct write. Worth deciding whether to delete `functions/` or repurpose it.
+- **Single hardcoded encounter** (`dragon`). Fine for one boss at a time; would need a chooser in `bosscontrol.html` to run multiple.
+- **Backgrounds are colors, not art** — see below.
+
+---
+
+## Pixel Art — backgrounds & boss characters
+
+This is the next planned pass. Two different hooks, two different amounts of work:
+
+**Boss characters — mostly ready.** `boss.html`'s `setDragonGraphic()` already supports `type: 'image'` (loads any URL into Phaser at runtime, sized to 200×200). `bosscontrol.html`'s `BOSS_GRAPHICS` array has a marked spot for this:
+```js
+// { id: 'art-dragon', label: 'Dragon', type: 'image', src: 'imgs/bosses/dragon.png' },
 ```
+To add art: drop transparent PNGs in a new `imgs/bosses/` folder and add an entry per boss above the emoji fallbacks. No other code changes needed.
 
----
+**Backgrounds — needs a small code change first.** `boss.html`'s `BACKGROUND_THEMES` (and `setBackground()`) only ever draw two-color gradients via Phaser `Graphics` — there is no image-loading path for backgrounds today, unlike the boss graphic. To use pixel art backgrounds we'll need to extend `setBackground()` to optionally load and display a full-bleed image (similar pattern to `setDragonGraphic`'s image branch), then point each `BOSS_BACKGROUNDS` entry at an asset instead of/alongside a gradient. Plan to do this together with sourcing the art rather than treating it as a drop-in.
 
-## Deployment Workflow
-
-### Step 1: Pre-Flight Check
-```bash
-cd /home/user/nodicedataset
-git status                          # Clean branch
-firebase projects:list              # Logged in
-npm install -g firebase-tools       # CLI installed
-```
-
-### Step 2: Deploy Infrastructure
-```bash
-firebase deploy --only database     # Rules
-cd functions && npm install         # Dependencies
-cd ..
-firebase deploy --only functions    # Functions
-```
-
-### Step 3: Initialize Data
-```bash
-firebase database:set encounters/encounter_001 --data '{
-  "dragonHP": 500,
-  "dragonMaxHP": 500,
-  "status": "active",
-  "startedAt": 0,
-  "activePlayers": {},
-  "recentAttacks": {},
-  "counterAttackLog": {}
-}'
-```
-
-### Step 4: Test & Monitor
-```bash
-firebase functions:log --follow     # Watch logs
-# Open boss.html in browser
-# Open bossbattle.html on phone(s)
-# Click Attack, verify HP syncs
-```
-
----
-
-## Known Issues (Pre-Deployment)
-
-From `BOSS_BATTLE_DEBUG.md`:
-
-1. **Duplicate Cooldown Timers** (Medium severity)
-   - Listener fires multiple times, timer restarts
-   - Fix: Add `cooldownRunning` flag (documented in DEBUG.md)
-
-2. **Counter-Attack De-duplication** (Low severity)
-   - Only checks latest, might miss some
-   - Fix: Track `lastProcessedCounterId` (documented in DEBUG.md)
-
-3. **Memory Growth** (Low severity)
-   - Attack list grows forever
-   - Fix: Prune old attacks or limit listener (documented in DEBUG.md)
-
-**Recommendation:** Fix before testing with real users (optional for MVP testing)
-
----
-
-## Testing Checklist
-
-### Single Player
-- [ ] Open boss.html → shows dragon + health bar
-- [ ] Sign in on bossbattle.html → shows attack button
-- [ ] Click Attack → coin flip animates
-- [ ] Check boss.html → HP updates (smooth animation)
-- [ ] Verify result text appears
-- [ ] Failed roll → 1.5s cooldown timer
-- [ ] Successful roll → no cooldown
-
-### Multiplayer
-- [ ] Open boss.html once (display)
-- [ ] Open bossbattle.html on 2+ devices
-- [ ] All attack simultaneously
-- [ ] All attacks register on boss.html
-- [ ] Player count increases
-- [ ] Attacks sync in real-time
-
-### Edge Cases
-- [ ] Hero defeats dragon → victory screen appears
-- [ ] Victory redirects to coinflip2.html
-- [ ] Counter-attack hits player → 5s timeout
-- [ ] Refresh page mid-battle → state recovered
-- [ ] Multiple counter-attacks → no duplicates
-
----
-
-## Performance Metrics
-
-### Expected
-- **Latency:** < 500ms from attack to HP update (target: < 200ms)
-- **Animations:** 60 FPS (smooth, no jank)
-- **Database cost:** < $0.01/month (free tier)
-- **Concurrent users:** Supports 5-50 (tested for)
-
-### Monitor
-```bash
-firebase database:get encounters/encounter_001/recentAttacks | wc -l
-# Watch growth - if > 2000 attacks, implement pruning
-```
-
----
-
-## Troubleshooting Quick Links
-
-| Problem | Solution |
-|---------|----------|
-| HP doesn't update | See "Issue: Encounter not found" in BOSS_BATTLE_DEBUG.md |
-| Button always disabled | See "Issue: Health bar doesn't animate" in DEBUG.md |
-| Attacks don't register | See "Issue: Attacks not applying damage" in MANUAL_SETUP.md |
-| Cloud Functions fail to deploy | See "Issue: Cloud Functions not deploying" in MANUAL_SETUP.md |
-| Memory/lag during battle | See Issue #3 in BOSS_BATTLE_DEBUG.md (prune attacks) |
-
----
-
-## Next Steps
-
-### Immediate (Session 2)
-1. Read `BOSS_BATTLE_HANDOFF.md` completely
-2. Run `boss-battle-setup.sh` OR follow `BOSS_BATTLE_MANUAL_SETUP.md`
-3. Test with single user, then multiplayer
-4. Fix any Issues from BOSS_BATTLE_DEBUG.md
-5. Measure latency and performance
-
-### Soon (Session 3)
-1. Adjust dragon HP based on test results
-2. Enhance victory screen (visual polish)
-3. Add red flash on damage
-4. Test with 20+ concurrent players
-5. Optimize database queries if needed
-
-### Future (Phase 4+)
-- Multiple enemies/rounds
-- Leaderboards
-- Achievements
-- Difficulty scaling
-- Different attack types
-
----
-
-## Support References
-
-- **Firebase Docs:** https://firebase.google.com/docs
-- **Phaser 4 Docs:** https://newdocs.phaser.io/
-- **Realtime DB:** https://firebase.google.com/docs/database
-- **Cloud Functions:** https://firebase.google.com/docs/functions
-
----
-
-## File Structure
-
-```
-/home/user/nodicedataset/
-├── bossbattle.html                     User attack page
-├── boss.html                           Display page
-├── functions/
-│   ├── index.js                        Cloud Functions entry
-│   ├── validateAttack.js               Game logic
-│   └── package.json                    Dependencies
-├── database.rules.json                 Security rules (updated)
-├── BOSS_BATTLE_README.md               This file
-├── BOSS_BATTLE_HANDOFF.md              Implementation guide (READ FIRST)
-├── BOSS_BATTLE_QUICKREF.md             Quick command reference
-├── BOSS_BATTLE_MANUAL_SETUP.md         Step-by-step setup
-├── BOSS_BATTLE_DEBUG.md                Issues & fixes
-├── BOSS_BATTLE_CODE_REVIEW.md          Security & analysis
-└── boss-battle-setup.sh                Automated setup script
-```
-
----
-
-## Summary
-
-✅ **Phase 1 Complete:** Core loop fully implemented and documented
-
-📋 **Documentation:** 6 comprehensive guides created
-
-⚙️ **Ready for:** Deployment and testing
-
-🎮 **Next:** Follow BOSS_BATTLE_HANDOFF.md to deploy and test
-
----
-
-**Questions?** See relevant documentation file in the list above.  
-**Something broken?** Check BOSS_BATTLE_DEBUG.md first.  
-**Just want commands?** See BOSS_BATTLE_QUICKREF.md.
-
+Suggested asset targets once we're picking art:
+- Backgrounds: one per theme (cave, volcano, ice, ruins, abyss, forest) — full-screen, safe to crop/cover since `boss.html` runs edge-to-edge.
+- Boss characters: transparent PNG, roughly square, works at ~200×200 rendered size (the dragon emoji today sits at `fontSize: 200px`).
